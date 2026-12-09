@@ -149,8 +149,11 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 {
 	WalReceiverConn *conn;
 	PostgresPollingStatusType status;
-	const char *keys[6];
-	const char *vals[6];
+/* BEGIN_NEON */
+	char	   *password = NULL;
+	const char *keys[7];
+	const char *vals[7];
+/* END_NEON */
 	int			i = 0;
 	char	   *options_val = NULL;
 	bool		allow_unsafe_opts = false;
@@ -244,6 +247,23 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 	keys[++i] = "fallback_application_name";
 	vals[i] = appname;
 
+/* BEGIN_NEON */
+	/*
+	 * We use the output GetWalRcvPassword_hook for the password because
+	 * conninfo strings are limited to MAXCONNINFO in length. Our tokens can
+	 * make the connection info larger than the limit.
+	 */
+	if (pg_strcasecmp(appname, "walreceiver") == 0 && GetWalRcvPassword_hook)
+	{
+		password = GetWalRcvPassword_hook();
+		if (password && password[0] != '\0')
+		{
+			keys[++i] = "password";
+			vals[i] = password;
+		}
+	}
+/* END_NEON */
+
 	keys[++i] = NULL;
 	vals[i] = NULL;
 
@@ -252,6 +272,8 @@ libpqrcv_connect(const char *conninfo, bool replication, bool logical,
 	conn = palloc0(sizeof(WalReceiverConn));
 	conn->streamConn = PQconnectStartParams(keys, vals,
 											 /* expand_dbname = */ true);
+	if (password)
+		pfree(password);
 	if (PQstatus(conn->streamConn) == CONNECTION_BAD)
 		goto bad_connection_errmsg;
 

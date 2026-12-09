@@ -93,6 +93,8 @@ bool		hot_standby_feedback;
 static WalReceiverConn *wrconn = NULL;
 WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 
+GetWalRcvPassword_hook_type GetWalRcvPassword_hook = NULL;
+
 /*
  * Server's WAL flush position from the last IDENTIFY_SYSTEM call.
  * Written by libpqwalreceiver, read by walreceiver main loop.
@@ -1086,6 +1088,13 @@ static void
 XLogWalRcvFlush(bool dying, TimeLineID tli)
 {
 	Assert(tli != 0);
+
+	if (dying)
+	{
+		ereport(LOG,
+				(errmsg("stop streaming WAL from primary at %X/%X on timeline %u",
+						LSN_FORMAT_ARGS(LogstreamResult.Write), tli)));
+	}
 
 	if (LogstreamResult.Flush < LogstreamResult.Write)
 	{
