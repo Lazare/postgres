@@ -18,6 +18,7 @@
 #include "access/amapi.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/reloptions.h"
 #include "access/sysattr.h"
 #include "access/tableam.h"
@@ -107,6 +108,8 @@ static Oid	ReindexTable(const ReindexStmt *stmt, const ReindexParams *params,
 static void ReindexMultipleTables(const ReindexStmt *stmt,
 								  const ReindexParams *params);
 static void reindex_error_callback(void *arg);
+static List *ReindexPinRelations(const List *relationLocks);
+static void ReindexUnpinRelations(List *relations);
 static void ReindexPartitions(const ReindexStmt *stmt, Oid relid,
 							  const ReindexParams *params, bool isTopLevel);
 static void ReindexMultipleInternal(const ReindexStmt *stmt, const List *relids,
@@ -927,6 +930,22 @@ DefineIndex(Oid tableId,
 					  accessMethodName, accessMethodId,
 					  amcanorder, stmt->isconstraint, root_save_userid,
 					  root_save_sec_context, &root_save_nestlevel);
+
+	/*
+	 * The below call to index_create() creates the dependencies on types.  We
+	 * are responsible for checking USAGE.
+	 */
+	if (check_rights)
+	{
+		if (indexInfo->ii_Expressions)
+			CheckUsageOnTypesInSingleRelExpr((Node *) indexInfo->ii_Expressions,
+											 tableId,
+											 root_save_userid);
+		if (indexInfo->ii_Predicate)
+			CheckUsageOnTypesInSingleRelExpr((Node *) indexInfo->ii_Predicate,
+											 tableId,
+											 root_save_userid);
+	}
 
 	/*
 	 * Extra checks when creating a PRIMARY KEY index.
@@ -2461,7 +2480,9 @@ makeObjectName(const char *name1, const char *name2, const char *label)
  * constraint names.)
  *
  * Note: it is theoretically possible to get a collision anyway, if someone
- * else chooses the same name concurrently.  This is fairly unlikely to be
+ * else chooses the same name concurrently.  We shorten the race condition
+ * window by checking for conflicting relations using SnapshotDirty, but
+ * that doesn't close the window entirely.  This is fairly unlikely to be
  * a problem in practice, especially if one is holding an exclusive lock on
  * the relation identified by name1.  However, if choosing multiple names
  * within a single command, you'd better create the new object and do
@@ -2477,15 +2498,45 @@ ChooseRelationName(const char *name1, const char *name2,
 	int			pass = 0;
 	char	   *relname = NULL;
 	char		modlabel[NAMEDATALEN];
+	SnapshotData SnapshotDirty;
+	Relation	pgclassrel;
+
+	/* prepare to search pg_class with a dirty snapshot */
+	InitDirtySnapshot(SnapshotDirty);
+	pgclassrel = table_open(RelationRelationId, AccessShareLock);
 
 	/* try the unmodified label first */
 	strlcpy(modlabel, label, sizeof(modlabel));
 
 	for (;;)
 	{
+		ScanKeyData key[2];
+		SysScanDesc scan;
+		bool		collides;
+
 		relname = makeObjectName(name1, name2, modlabel);
 
-		if (!OidIsValid(get_relname_relid(relname, namespaceid)))
+		/* is there any conflicting relation name? */
+		ScanKeyInit(&key[0],
+					Anum_pg_class_relname,
+					BTEqualStrategyNumber, F_NAMEEQ,
+					CStringGetDatum(relname));
+		ScanKeyInit(&key[1],
+					Anum_pg_class_relnamespace,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(namespaceid));
+
+		scan = systable_beginscan(pgclassrel, ClassNameNspIndexId,
+								  true /* indexOK */ ,
+								  &SnapshotDirty,
+								  2, key);
+
+		collides = HeapTupleIsValid(systable_getnext(scan));
+
+		systable_endscan(scan);
+
+		/* break out of loop if no conflict */
+		if (!collides)
 		{
 			if (!isconstraint ||
 				!ConstraintNameExists(relname, namespaceid))
@@ -2496,6 +2547,8 @@ ChooseRelationName(const char *name1, const char *name2,
 		pfree(relname);
 		snprintf(modlabel, sizeof(modlabel), "%s%d", label, ++pass);
 	}
+
+	table_close(pgclassrel, AccessShareLock);
 
 	return relname;
 }
@@ -3377,6 +3430,47 @@ ReindexMultipleInternal(const ReindexStmt *stmt, const List *relids, const Reind
 
 
 /*
+ * ReindexPinRelations
+ *
+ * Pin the relations listed in "relationLocks".  Session locks do not conflict
+ * with their own holder, hence this protects the relations reindexed from
+ * concurrent activity happening within the REINDEX itself.
+ */
+static List *
+ReindexPinRelations(const List *relationLocks)
+{
+	List	   *relations = NIL;
+	ListCell   *lc;
+
+	foreach(lc, relationLocks)
+	{
+		LockRelId  *lockrelid = (LockRelId *) lfirst(lc);
+
+		/* session lock already held on this relation, NoLock is fine */
+		relations = lappend(relations,
+							relation_open(lockrelid->relId, NoLock));
+	}
+
+	return relations;
+}
+
+/*
+ * ReindexUnpinRelations
+ *
+ * Close the relations opened by ReindexPinRelations().
+ */
+static void
+ReindexUnpinRelations(List *relations)
+{
+	ListCell   *lc;
+
+	foreach(lc, relations)
+		relation_close((Relation) lfirst(lc), NoLock);
+
+	list_free(relations);
+}
+
+/*
  * ReindexRelationConcurrently - process REINDEX CONCURRENTLY for given
  * relation OID
  *
@@ -3926,6 +4020,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	foreach(lc, newIndexIds)
 	{
 		ReindexIndexInfo *newidx = lfirst(lc);
+		List	   *pinnedRels;
 
 		/* Start new transaction for this index's concurrent build */
 		StartTransactionCommand();
@@ -3955,12 +4050,22 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
+		/*
+		 * Index expressions and predicates are evaluated below, so pin the
+		 * relations.
+		 */
+		pinnedRels = ReindexPinRelations(relationLocks);
+
 		/* Perform concurrent build of new index */
 		index_concurrently_build(newidx->tableId, newidx->indexId);
+
+		ReindexUnpinRelations(pinnedRels);
 
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 	}
+
+	INJECTION_POINT("reindex-conc-index-built");
 
 	StartTransactionCommand();
 
@@ -3987,6 +4092,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		ReindexIndexInfo *newidx = lfirst(lc);
 		TransactionId limitXmin;
 		Snapshot	snapshot;
+		List	   *pinnedRels;
 
 		StartTransactionCommand();
 
@@ -4019,7 +4125,15 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
+		/*
+		 * Index expressions and predicates are evaluated below, so pin the
+		 * relations.
+		 */
+		pinnedRels = ReindexPinRelations(relationLocks);
+
 		validate_index(newidx->tableId, newidx->indexId, snapshot);
+
+		ReindexUnpinRelations(pinnedRels);
 
 		/*
 		 * We can now do away with our active snapshot, we still need to save
@@ -4095,10 +4209,18 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 									 false);
 
 		/*
+		 * Swapping the indexes might involve TOAST table access, so ensure we
+		 * have a valid snapshot.
+		 */
+		PushActiveSnapshot(GetTransactionSnapshot());
+
+		/*
 		 * Swap old index with the new one.  This also marks the new one as
 		 * valid and the old one as not valid.
 		 */
 		index_concurrently_swap(newidx->indexId, oldidx->indexId, oldName);
+
+		PopActiveSnapshot();
 
 		/*
 		 * Invalidate the relcache for the table, so that after this commit

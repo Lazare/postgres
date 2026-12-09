@@ -163,6 +163,9 @@ XLogReaderFree(XLogReaderState *state)
 	if (state->seg.ws_file != -1)
 		state->routine.segment_close(state);
 
+	/* Release queued records before freeing the decode buffer */
+	ResetDecoder(state);
+
 	if (state->decode_buffer && state->free_decode_buffer)
 		pfree(state->decode_buffer);
 
@@ -748,11 +751,12 @@ skip_invalid:
 			/* Calculate pointer to beginning of next page */
 			targetPagePtr += XLOG_BLCKSZ;
 
-			/* Wait for the next page to become available */
-			readOff = ReadPageInternal(state, targetPagePtr,
-									   Min(total_len - gotlen + SizeOfXLogShortPHD,
-										   XLOG_BLCKSZ));
-
+			/*
+			 * Read the page header before processing the record data, so we
+			 * can handle the case where the previous record ended as being a
+			 * partial one.
+			 */
+			readOff = ReadPageInternal(state, targetPagePtr, SizeOfXLogShortPHD);
 			if (readOff == XLREAD_WOULDBLOCK)
 				return XLREAD_WOULDBLOCK;
 			else if (readOff < 0)
@@ -810,6 +814,15 @@ skip_invalid:
 
 				SKIP_INVALID_RECORD(RecPtr);
 			}
+
+			/* Wait for the next page to become available */
+			readOff = ReadPageInternal(state, targetPagePtr,
+									   Min(total_len - gotlen + SizeOfXLogShortPHD,
+										   XLOG_BLCKSZ));
+			if (readOff == XLREAD_WOULDBLOCK)
+				return XLREAD_WOULDBLOCK;
+			else if (readOff < 0)
+				goto err;
 
 			/* Append the continuation from this page to the buffer */
 			pageHeaderSize = XLogPageHeaderSize(pageHeader);
@@ -1644,8 +1657,7 @@ WALRead(XLogReaderState *state,
  */
 
 /*
- * Private function to reset the state, forgetting all decoded records, if we
- * are asked to move to a new read position.
+ * Forget all decoded records, freeing any oversized ones.
  */
 static void
 ResetDecoder(XLogReaderState *state)
@@ -1804,7 +1816,7 @@ DecodeXLogRecord(XLogReaderState *state,
 				report_invalid_record(state,
 									  "out-of-order block_id %u at %X/%X",
 									  block_id,
-									  LSN_FORMAT_ARGS(state->ReadRecPtr));
+									  LSN_FORMAT_ARGS(lsn));
 				goto err;
 			}
 			decoded->max_block_id = block_id;
@@ -1827,7 +1839,7 @@ DecodeXLogRecord(XLogReaderState *state,
 			{
 				report_invalid_record(state,
 									  "BKPBLOCK_HAS_DATA set, but no data included at %X/%X",
-									  LSN_FORMAT_ARGS(state->ReadRecPtr));
+									  LSN_FORMAT_ARGS(lsn));
 				goto err;
 			}
 			if (!blk->has_data && blk->data_len != 0)
@@ -1835,7 +1847,7 @@ DecodeXLogRecord(XLogReaderState *state,
 				report_invalid_record(state,
 									  "BKPBLOCK_HAS_DATA not set, but data length is %u at %X/%X",
 									  (unsigned int) blk->data_len,
-									  LSN_FORMAT_ARGS(state->ReadRecPtr));
+									  LSN_FORMAT_ARGS(lsn));
 				goto err;
 			}
 			datatotal += blk->data_len;
@@ -1875,7 +1887,7 @@ DecodeXLogRecord(XLogReaderState *state,
 										  (unsigned int) blk->hole_offset,
 										  (unsigned int) blk->hole_length,
 										  (unsigned int) blk->bimg_len,
-										  LSN_FORMAT_ARGS(state->ReadRecPtr));
+										  LSN_FORMAT_ARGS(lsn));
 					goto err;
 				}
 
@@ -1890,7 +1902,7 @@ DecodeXLogRecord(XLogReaderState *state,
 										  "BKPIMAGE_HAS_HOLE not set, but hole offset %u length %u at %X/%X",
 										  (unsigned int) blk->hole_offset,
 										  (unsigned int) blk->hole_length,
-										  LSN_FORMAT_ARGS(state->ReadRecPtr));
+										  LSN_FORMAT_ARGS(lsn));
 					goto err;
 				}
 
@@ -1903,7 +1915,7 @@ DecodeXLogRecord(XLogReaderState *state,
 					report_invalid_record(state,
 										  "BKPIMAGE_COMPRESSED set, but block image length %u at %X/%X",
 										  (unsigned int) blk->bimg_len,
-										  LSN_FORMAT_ARGS(state->ReadRecPtr));
+										  LSN_FORMAT_ARGS(lsn));
 					goto err;
 				}
 
@@ -1917,8 +1929,8 @@ DecodeXLogRecord(XLogReaderState *state,
 				{
 					report_invalid_record(state,
 										  "neither BKPIMAGE_HAS_HOLE nor BKPIMAGE_COMPRESSED set, but block image length is %u at %X/%X",
-										  (unsigned int) blk->data_len,
-										  LSN_FORMAT_ARGS(state->ReadRecPtr));
+										  (unsigned int) blk->bimg_len,
+										  LSN_FORMAT_ARGS(lsn));
 					goto err;
 				}
 			}
@@ -1933,7 +1945,7 @@ DecodeXLogRecord(XLogReaderState *state,
 				{
 					report_invalid_record(state,
 										  "BKPBLOCK_SAME_REL set but no previous rel at %X/%X",
-										  LSN_FORMAT_ARGS(state->ReadRecPtr));
+										  LSN_FORMAT_ARGS(lsn));
 					goto err;
 				}
 
@@ -1945,7 +1957,7 @@ DecodeXLogRecord(XLogReaderState *state,
 		{
 			report_invalid_record(state,
 								  "invalid block_id %u at %X/%X",
-								  block_id, LSN_FORMAT_ARGS(state->ReadRecPtr));
+								  block_id, LSN_FORMAT_ARGS(lsn));
 			goto err;
 		}
 	}
@@ -2012,7 +2024,7 @@ DecodeXLogRecord(XLogReaderState *state,
 shortdata_err:
 	report_invalid_record(state,
 						  "record with invalid length at %X/%X",
-						  LSN_FORMAT_ARGS(state->ReadRecPtr));
+						  LSN_FORMAT_ARGS(lsn));
 err:
 	*errormsg = state->errormsg_buf;
 

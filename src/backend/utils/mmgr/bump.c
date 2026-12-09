@@ -316,7 +316,7 @@ BumpAllocLarge(MemoryContext context, Size size, int flags)
 
 	block = (BumpBlock *) malloc(blksize);
 	if (block == NULL)
-		return NULL;
+		return MemoryContextAllocationFailure(context, size, flags);
 
 	context->mem_allocated += blksize;
 
@@ -793,6 +793,10 @@ BumpCheck(MemoryContext context)
 			/* chunks have both block and context pointers, so check both */
 			if (chunkblock != block)
 				elog(WARNING, "problem in Bump %s: bogus block link in block %p, chunk %p",
+					 name, block, chunk);
+
+			if (!sentinel_ok(MemoryChunkGetPointer(chunk), chunk->requested_size))
+				elog(WARNING, "problem in Bump %s: detected write past chunk end in block %p, chunk %p",
 					 name, block, chunk);
 		}
 
